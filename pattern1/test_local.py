@@ -14,9 +14,9 @@ def go(frames):
         tmp = Path(tmp)
         subprocess.run([sys.executable, here / "convert.py", src, tmp / "in", "--frames", *frames], check=True, capture_output=True)
         subprocess.run([sys.executable, here / "run.py", "--inputs", tmp / "in" / "inputs.json", "--output", tmp / "p.zip"], check=True)
-        z = zipfile.ZipFile(tmp / "p.zip")
-        sub = json.loads(z.read("submission.json"))
-        img = np.load(io.BytesIO(z.read("images/pattern-1.npy")))
+        with zipfile.ZipFile(tmp / "p.zip") as z:   # close it, or Windows cannot delete the folder
+            sub = json.loads(z.read("submission.json"))
+            img = np.load(io.BytesIO(z.read("images/pattern-1.npy")))
     used = {f.split("=")[0]: [int(x) for x in f.split("=")[1].split(",")] for f in frames}
     held = [load(s, i) for s in all_ids for i in all_ids[s] if i not in used.get(s, [])]
     ref = np.mean(held, axis=0)

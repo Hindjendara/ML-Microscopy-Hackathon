@@ -1,4 +1,12 @@
-"""SPARE Pattern 1: fitted stripe model plus fitted defects. NumPy only."""
+"""SPARE Pattern 1: one joint least-squares fit of stripes and defects. NumPy only.
+
+1. Average the declared frames and turn the image so the stripes run up and down.
+2. Rough stripe template and rough defects (also the backup answer).
+3. Joint model: a level and a sine wave for the stripes, plus spots for the defects, all
+   fitted together. Every extra term (stripe tilt, slopes, harmonics, oval or sharp-edged
+   defects, one long defect or two round ones) is kept only if the data clearly need it.
+4. If what is left does not look like plain noise, return the backup answer instead.
+"""
 
 import argparse
 from io import BytesIO
@@ -13,8 +21,11 @@ SIGMA = 1.2         # smoothing of the leftover image, in pixels
 MIN_AREA = 6        # smallest blob kept by the coarse pass, in pixels
 TILT = 0.2          # largest stripe tilt searched, in pixels sideways per row
 SCALES = (1.2, 2.0, 3.0, 4.5)   # defect sizes tried by the matched filter, in pixels
-Z_FIND = 5.5        # matched-filter score needed to call a defect
-MAX_PARTS = 8       # most Gaussian parts fitted per field
+Z_FIND = 5.0        # matched-filter score needed to call a defect
+Z_ACCEPT = 6.5      # a bump stronger than this in the leftover means the model is wrong
+MAX_PARTS = 8       # most defects fitted per field
+PENALTY = 6.5       # misfit each extra number must remove to be kept, in noise variances
+NO_DIP = 0.9        # two parts are one defect if brightness between them stays above this share
 MERGE = 6.0         # parts closer than this many pixels count as one defect
 
 
@@ -144,7 +155,7 @@ def stripe_design(shape, period, tilt, harmonics):
 
 
 def fit_stripes(image, use, period, tilt):
-    """Least-squares stripes: offset, slopes and a few harmonics of one period."""
+    """Starting stripes from the pixels in `use`. Returns (coefficients, period, tilt, harmonics)."""
     target = image.ravel()
     pick = use.ravel()
 
@@ -153,7 +164,7 @@ def fit_stripes(image, use, period, tilt):
         design = stripe_design(image.shape, p, t, harmonics)
         coef, *_ = np.linalg.lstsq(design[pick], target[pick], rcond=None)
         model = (design @ coef).reshape(image.shape)
-        return float(((model.ravel() - target)[pick] ** 2).sum()), model
+        return float(((model.ravel() - target)[pick] ** 2).sum()), (coef, harmonics)
 
     def refine(value, step, cost_at):
         for _ in range(7):
@@ -169,103 +180,316 @@ def fit_stripes(image, use, period, tilt):
     for _ in range(2):
         period = refine(period, 0.25 * period ** 2 / image.shape[1], lambda p: solve(p, tilt)[0])
         tilt = refine(tilt, 0.006, lambda t: solve(period, t)[0])
-    return solve(period, tilt)[1], tilt
+    coef, harmonics = solve(period, tilt)[1]
+    return coef, period, tilt, harmonics
 
 
-def blob_model(params, y, x):
-    amp, cx, cy, log_sx, log_sy, theta = params
+# ---- Joint model -----------------------------------------------------------
+# image = stripes + defects. A term is kept only when it lowers the misfit, counted in
+# noise variances, by more than PENALTY for each number it adds.
+#
+# A model is (stripes, layout, defects):
+#   stripes  [period, tilt, level, cos1, sin1, cos2, sin2, ..., slope_y, slope_x]
+#   layout   (number of harmonics, slopes used?, tilt used?)
+#   defects  [(shape, numbers), ...] with numbers as read by unpack()
+SHAPES = {"round": 4, "round_sharp": 5, "oval": 6, "oval_sharp": 7}   # numbers per defect
+LOG_MIN, SHARP_MAX = np.log(0.6), np.log(6.0)   # smallest size (px) and sharpest edge, as logs
+
+
+def unpack(shape, p):
+    """Any shape -> (amp, cx, cy, log_sx, log_sy, theta, sharpness)."""
+    if shape == "round":
+        return p[0], p[1], p[2], p[3], p[3], 0.0, 1.0
+    if shape == "round_sharp":
+        return p[0], p[1], p[2], p[3], p[3], 0.0, np.exp(p[4])
+    return p[0], p[1], p[2], p[3], p[4], p[5], (np.exp(p[6]) if shape == "oval_sharp" else 1.0)
+
+
+def defect_image(defect, y, x):
+    amp, cx, cy, log_sx, log_sy, theta, sharp = unpack(*defect)
     c, s = np.cos(theta), np.sin(theta)
-    u = (x - cx) * c + (y - cy) * s
-    v = -(x - cx) * s + (y - cy) * c
-    return amp * np.exp(-(u ** 2 / (2 * np.exp(2 * log_sx)) + v ** 2 / (2 * np.exp(2 * log_sy))))
+    u = ((x - cx) * c + (y - cy) * s) * np.exp(-log_sx)
+    v = (-(x - cx) * s + (y - cy) * c) * np.exp(-log_sy)
+    r2 = 0.5 * (u * u + v * v)
+    return amp * np.exp(-(r2 if sharp == 1.0 else r2 ** sharp))
 
 
-def fit_blob(leftover, row, col, scale, rotate):
-    """Fit one Gaussian near (row, col) by damped least squares; tilted only if `rotate`."""
-    height, width = leftover.shape
-    reach = int(3 * scale + 6)
-    r0, r1 = max(0, row - reach), min(height, row + reach + 1)
-    c0, c1 = max(0, col - reach), min(width, col + reach + 1)
-    y, x = np.mgrid[r0:r1, c0:c1].astype(np.float64)
-    data = leftover[r0:r1, c0:c1]
-    low = np.array([-2.0, c0 - 1.0, r0 - 1.0, np.log(0.6), np.log(0.6), -np.pi])
-    high = np.array([2.0, c1, r1, np.log(max(height, width) / 2), np.log(max(height, width) / 2), np.pi])
-    params = np.array([leftover[row, col] * 1.5, col, row, np.log(scale), np.log(scale), 0.0])
-    if not rotate:
-        low[5] = high[5] = 0.0
-    params = np.clip(params, low, high)
-    steps = np.array([1e-4, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3])
-    error = data - blob_model(params, y, x)
-    cost, damping = float((error ** 2).sum()), 1e-2
-    for _ in range(60):
-        jac = np.stack([
-            ((blob_model(params + np.eye(6)[i] * steps[i], y, x) - blob_model(params, y, x)) / steps[i]).ravel()
-            for i in range(6)
-        ], axis=1)
-        normal = jac.T @ jac
-        move = np.linalg.solve(normal + damping * np.diag(np.diag(normal)) + 1e-9 * np.eye(6), jac.T @ error.ravel())
-        trial = np.clip(params + move, low, high)
-        trial_error = data - blob_model(trial, y, x)
-        trial_cost = float((trial_error ** 2).sum())
-        if trial_cost < cost:
-            done = cost - trial_cost < 1e-9 * cost
-            params, error, cost, damping = trial, trial_error, trial_cost, damping / 3
-            if done:
-                break
-        else:
-            damping *= 4
-            if damping > 1e8:
-                break
-    return params, cost
+def convert(defect, shape):
+    """Starting numbers for another shape."""
+    amp, cx, cy, log_sx, log_sy, theta, sharp = unpack(*defect)
+    log_sharp = np.log(max(sharp, 1.5))
+    mean = (log_sx + log_sy) / 2
+    if abs(log_sx - log_sy) < 0.05:
+        log_sx, log_sy = mean + 0.1, mean - 0.1
+    return shape, np.array({"round": [amp, cx, cy, mean],
+                            "round_sharp": [amp, cx, cy, mean, log_sharp],
+                            "oval": [amp, cx, cy, log_sx, log_sy, theta],
+                            "oval_sharp": [amp, cx, cy, log_sx, log_sy, theta, log_sharp]}[shape])
 
 
-def find_parts(leftover, noise):
-    """Peel off Gaussian parts, strongest first, until nothing stands out."""
-    height, width = leftover.shape
-    y, x = np.mgrid[:height, :width].astype(np.float64)
-    rest = leftover.copy()
-    parts = []
-    for _ in range(MAX_PARTS):
+class Field:
+    """Least-squares fit of stripes and defects together on one image."""
+
+    def __init__(self, data, noise):
+        self.data, self.noise = data, noise
+        self.height, self.width = data.shape
+        self.y, self.x = np.mgrid[:self.height, :self.width].astype(np.float64)
+
+    def stripe_parts(self, stripes, layout):
+        """Images that the stripe numbers from `level` on multiply."""
+        harmonics, slopes, tilted = layout
+        angle = 2 * np.pi * (self.x - (stripes[1] if tilted else 0.0) * (self.y - (self.height - 1) / 2)) / stripes[0]
+        columns = [np.ones_like(angle)]
+        for h in range(1, harmonics + 1):
+            columns += [np.cos(h * angle), np.sin(h * angle)]
+        if slopes:
+            columns += [(self.y - (self.height - 1) / 2) / self.height, (self.x - (self.width - 1) / 2) / self.width]
+        return np.stack(columns)
+
+    def image(self, model):
+        stripes, layout, defects = model
+        out = np.tensordot(stripes[2:], self.stripe_parts(stripes, layout), 1)
+        for defect in defects:
+            out = out + defect_image(defect, self.y, self.x)
+        return out
+
+    def size(self, model):
+        """How many numbers the model uses."""
+        _, (harmonics, slopes, tilted), defects = model
+        return 2 + 2 * harmonics + 2 * slopes + tilted + sum(SHAPES[s] for s, _ in defects)
+
+    def score(self, model, cost):
+        return cost + PENALTY * self.size(model)
+
+    def jacobian(self, model):
+        """Change of every pixel per unit change of every number."""
+        stripes, layout, defects = model
+        basis = self.stripe_parts(stripes, layout)
+        base = np.tensordot(stripes[2:], basis, 1)
+        columns = []
+        for i, step in ((0, 1e-4), (1, 1e-5)):
+            if i == 1 and not layout[2]:
+                columns.append(np.zeros_like(base))
+                continue
+            moved = stripes.copy()
+            moved[i] += step
+            columns.append((np.tensordot(stripes[2:], self.stripe_parts(moved, layout), 1) - base) / step)
+        columns += list(basis)
+        for shape, p in defects:
+            here = defect_image((shape, p), self.y, self.x)
+            for i in range(p.size):
+                moved = p.copy()
+                moved[i] += 1e-4
+                columns.append((defect_image((shape, moved), self.y, self.x) - here) / 1e-4)
+        return np.stack([c.ravel() for c in columns], axis=1)
+
+    def clip(self, model):
+        """Keep defects inside sensible bounds."""
+        stripes, layout, defects = model
+        top = np.log(max(self.height, self.width) / 2)
+        fixed = []
+        for shape, p in defects:
+            p = p.copy()
+            p[0] = np.clip(p[0], -2, 2)
+            p[1], p[2] = np.clip(p[1], -1, self.width), np.clip(p[2], -1, self.height)
+            p[3] = np.clip(p[3], LOG_MIN, top)
+            if p.size >= 6:
+                p[4] = np.clip(p[4], LOG_MIN, top)
+            if shape.endswith("sharp"):
+                p[-1] = np.clip(p[-1], 0.0, SHARP_MAX)
+            fixed.append((shape, p))
+        return stripes, layout, fixed
+
+    def step(self, model, move):
+        stripes, layout, defects = model
+        n = stripes.size
+        moved = []
+        for shape, p in defects:
+            moved.append((shape, p + move[n:n + p.size]))
+            n += p.size
+        return self.clip((stripes + move[:stripes.size], layout, moved))
+
+    def fit(self, model, rounds=25):
+        """Damped least squares over all numbers at once. Returns (model, cost / noise^2)."""
+        model = self.clip(model)
+        error = self.data - self.image(model)
+        cost, damping = float((error ** 2).sum()), 1e-3
+        fresh = True
+        for _ in range(rounds):
+            if fresh:
+                jac = self.jacobian(model)
+                normal, slope = jac.T @ jac, jac.T @ error.ravel()
+            scale = np.diag(np.diag(normal) + 1e-9)
+            trial = self.step(model, np.linalg.solve(normal + damping * scale, slope))
+            trial_error = self.data - self.image(trial)
+            trial_cost = float((trial_error ** 2).sum())
+            fresh = trial_cost < cost
+            if fresh:
+                small = cost - trial_cost < 0.01 * self.noise ** 2
+                model, error, cost, damping = trial, trial_error, trial_cost, damping / 5
+                if small:
+                    break
+            else:
+                damping *= 8
+                if damping > 1e6:
+                    break
+        return model, cost / self.noise ** 2
+
+    def best(self, options):
+        """Fit every option and return the one with the lowest penalised misfit."""
+        fitted = [self.fit(option) for option in options]
+        return min(fitted, key=lambda mc: self.score(*mc))
+
+    def pick_stripes(self, model, cost):
+        """Simplest stripe description the data allow."""
+        stripes, (harmonics, slopes, tilted), defects = model
+        most = int(max(1, min(5, np.ceil(stripes[0] / 2) - 1)))
+        level, waves = stripes[2:3], stripes[3:3 + 2 * harmonics]
+        best = (model, cost)
+        for h in range(1, most + 1):
+            for s in (False, True):
+                for t in (False, True):
+                    if (h, s, t) == (harmonics, slopes, tilted):
+                        continue
+                    w = np.zeros(2 * h)
+                    w[:min(w.size, waves.size)] = waves[:w.size]
+                    start = np.concatenate([[stripes[0], stripes[1] if t else 0.0], level, w, np.zeros(2 * s)])
+                    trial = self.fit((start, (h, s, t), defects), 8)
+                    if self.score(*trial) < self.score(*best):
+                        best = trial
+        return best
+
+    def reshape(self, model, cost, i):
+        """Best shape for defect i: the four single shapes, then two round spots if it came out long."""
+        stripes, layout, defects = model
+        before, after = defects[:i], defects[i + 1:]
+        options = [(stripes, layout, before + [convert(defects[i], s)] + after) for s in SHAPES if s != defects[i][0]]
+        model, cost = min([(model, cost), self.best(options)], key=lambda mc: self.score(*mc))
+        return self.split(model, cost, i)
+
+    def split(self, model, cost, i):
+        """Try to describe a long defect as two round spots."""
+        stripes, layout, defects = model
+        amp, cx, cy, log_sx, log_sy, theta, _ = unpack(*defects[i])
+        if log_sy > log_sx:
+            log_sx, log_sy, theta = log_sy, log_sx, theta + np.pi / 2
+        if log_sx - log_sy < np.log(1.3) or len(defects) >= MAX_PARTS:
+            return model, cost
+        dx, dy = np.exp(log_sx) * np.cos(theta), np.exp(log_sx) * np.sin(theta)
+        rest = defects[:i] + defects[i + 1:]
+        options = [(stripes, layout, rest + [("round", np.array([amp, cx + k * dx, cy + k * dy, log_sy])) for k in (-reach, reach)])
+                   for reach in (0.8, 1.2)]
+        return min([(model, cost), self.best(options)], key=lambda mc: self.score(*mc))
+
+    def join(self, model, cost, i, j):
+        """Try to describe defects i and j as a single one."""
+        stripes, layout, defects = model
+        a, b = unpack(*defects[i]), unpack(*defects[j])
+        gap = np.hypot(a[1] - b[1], a[2] - b[2])
+        if a[0] * b[0] < 0 or gap > 3 * np.exp(max(a[3:5])) + 3 * np.exp(max(b[3:5])):
+            return model, cost
+        wa, wb = (abs(p[0]) * np.exp(p[3] + p[4]) for p in (a, b))
+        mix = lambda k: (wa * a[k] + wb * b[k]) / (wa + wb)
+        start = ("oval", np.array([mix(0), mix(1), mix(2), np.log(np.exp(mix(3)) / 2 + gap / 2 + 0.3),
+                                   mix(4), np.arctan2(b[2] - a[2], b[1] - a[1])]))
+        rest = [d for k, d in enumerate(defects) if k not in (i, j)]
+        options = [(stripes, layout, rest + [start if s == "oval" else convert(start, s)]) for s in SHAPES]
+        return min([(model, cost), self.best(options)], key=lambda mc: self.score(*mc))
+
+    def strongest(self, rest):
+        """Best-matching bump in the leftover: (score, row, column, size)."""
         best = (0.0, 0, 0, SCALES[0])
         for scale in SCALES:
-            score = match_score(rest, scale, noise)
-            row, col = np.unravel_index(np.argmax(np.abs(score)), score.shape)
-            if abs(score[row, col]) > best[0]:
-                best = (abs(score[row, col]), row, col, scale)
-        if best[0] < Z_FIND:
-            break
-        params, cost = fit_blob(rest, best[1], best[2], best[3], rotate=False)
-        # Allow a tilted defect only when it fits clearly better than an upright one.
-        tilted, tilted_cost = fit_blob(rest, best[1], best[2], best[3], rotate=True)
-        if cost - tilted_cost > 12 * noise ** 2:
-            params = tilted
-        amp, cx, cy, log_sx, log_sy, _ = params
-        strength = abs(amp) * np.sqrt(np.pi * np.exp(log_sx + log_sy)) / noise
-        if strength < Z_FIND - 1 or not (-1 <= cx <= width and -1 <= cy <= height):
-            break
-        rest = rest - blob_model(params, y, x)
-        parts.append(params)
-    return parts
+            z = match_score(rest, scale, self.noise)
+            row, col = np.unravel_index(np.argmax(np.abs(z)), z.shape)
+            if abs(z[row, col]) > best[0]:
+                best = (abs(z[row, col]), row, col, scale)
+        return best
 
-
-def merge_points(parts, shape):
-    """One [x, y] per defect: join parts that sit close together."""
-    groups = []
-    for params in parts:
-        weight = abs(params[0]) * np.exp(params[3] + params[4])
-        for group in groups:
-            if any(np.hypot(params[1] - p[1], params[2] - p[2]) <= MERGE for p, _ in group):
-                group.append((params, weight))
+    def solve(self, model):
+        """Add defects one at a time, refitting everything each time, then settle the choices."""
+        model, cost = self.fit(model)
+        for _ in range(MAX_PARTS):
+            rest = self.data - self.image(model)
+            z, row, col, scale = self.strongest(rest)
+            if z < Z_FIND or len(model[2]) >= MAX_PARTS:
                 break
-        else:
-            groups.append([(params, weight)])
+            stripes, layout, defects = model
+            # Amplitude that best matches this bump, so the fit starts in the right place.
+            bump = defect_image(("round", np.array([1.0, col, row, np.log(scale)])), self.y, self.x)
+            found = ("round", np.array([(rest * bump).sum() / (bump ** 2).sum(), col, row, np.log(scale)]))
+            trial, trial_cost = self.fit((stripes, layout, defects + [found]))
+            before = self.score(model, cost)
+            trial, trial_cost = self.reshape(trial, trial_cost, len(defects))
+            for i in range(len(defects)):
+                if i < len(trial[2]) - 1:
+                    trial, trial_cost = self.join(trial, trial_cost, i, len(trial[2]) - 1)
+            if self.score(trial, trial_cost) >= before:
+                break
+            model, cost = trial, trial_cost
+        model, cost = self.pick_stripes(model, cost)
+        for i in range(len(model[2])):
+            model, cost = self.reshape(model, cost, i)
+        return model, cost
+
+
+def same_defect(a, b):
+    """No-dip rule: two parts are one defect if brightness does not dip between them."""
+    pa, pb = unpack(*a), unpack(*b)
+    if np.hypot(pa[1] - pb[1], pa[2] - pb[2]) <= MERGE:
+        return True
+    if pa[0] * pb[0] < 0:
+        return False
+    xs = np.array([pa[1], pb[1], (pa[1] + pb[1]) / 2])
+    ys = np.array([pa[2], pb[2], (pa[2] + pb[2]) / 2])
+    values = np.abs(defect_image(a, ys, xs) + defect_image(b, ys, xs))
+    return values[2] >= NO_DIP * min(values[0], values[1])
+
+
+def defect_points(defects, shape):
+    """One [x, y] per defect."""
+    label = list(range(len(defects)))
+    for i in range(len(defects)):
+        for j in range(i):
+            if same_defect(defects[i], defects[j]):
+                label = [label[j] if k == label[i] else k for k in label]
     points = []
-    for group in groups:
-        total = sum(w for _, w in group)
-        x = sum(p[1] * w for p, w in group) / total
-        y = sum(p[2] * w for p, w in group) / total
+    for group in dict.fromkeys(label):
+        members = [unpack(*d) for d, k in zip(defects, label) if k == group]
+        weights = np.array([abs(p[0]) * np.exp(p[3] + p[4]) for p in members])
+        x = sum(p[1] * w for p, w in zip(members, weights)) / weights.sum()
+        y = sum(p[2] * w for p, w in zip(members, weights)) / weights.sum()
         points.append([int(np.clip(round(x), 0, shape[1] - 1)), int(np.clip(round(y), 0, shape[0] - 1))])
     return points
+
+
+def joint_model(mean, raw, keep, tilt, line):
+    """(image, points) from the joint fit, or None if what is left is not plain noise."""
+    height, width = mean.shape
+    spectrum = np.abs(np.fft.rfft((line - line.mean()) * np.hanning(line.size), 16 * line.size))
+    freqs = np.fft.rfftfreq(16 * line.size)
+    band = (freqs > 2.0 / width) & (freqs < 1 / 3)
+    if not band.any() or spectrum[band].max() <= 0:
+        return None
+    period = 1 / freqs[band][np.argmax(spectrum[band])]
+    use = ~grow(keep, 3)
+    noise = robust_std(raw[use])
+    coef, period, tilt, harmonics = fit_stripes(mean, use, period, tilt)
+    waves = coef[3:3 + 2 * harmonics]
+    stripes = np.concatenate([[period, tilt], coef[:1], waves, coef[1:3]])
+    field = Field(mean, noise)
+    model, _ = field.solve((stripes, (harmonics, True, True), []))
+    image = field.image(model)
+    rest = mean - image
+    # Accept only if what is left looks like plain noise, along and across the stripes.
+    fold, _, pad = tilt_line(rest, model[0][1])
+    fold = fold[pad:-pad]
+    fold = fold[np.isfinite(fold)]
+    flat_enough = fold.std() < 1.5 * 1.2533 * noise / np.sqrt(height)
+    smooth_enough = field.strongest(rest)[0] < Z_ACCEPT
+    if flat_enough and smooth_enough and robust_std(rest) < 1.10 * noise and np.isfinite(image).all():
+        return image, defect_points(model[2], mean.shape)
+    return None
 
 
 def patch_defects(template, raw, leftover, found):
@@ -284,37 +508,6 @@ def patch_defects(template, raw, leftover, found):
     return image, points
 
 
-def exact_model(mean, raw, keep, tilt, line):
-    """Stripes as a few harmonics of one period plus Gaussian defects, or None if that does not fit."""
-    height, width = mean.shape
-    spectrum = np.abs(np.fft.rfft((line - line.mean()) * np.hanning(line.size), 16 * line.size))
-    freqs = np.fft.rfftfreq(16 * line.size)
-    band = (freqs > 2.0 / width) & (freqs < 1 / 3)
-    if not band.any() or spectrum[band].max() <= 0:
-        return None
-    period = 1 / freqs[band][np.argmax(spectrum[band])]
-    use = ~grow(keep, 3)
-    noise = robust_std(raw[use])
-    stripes, tilt = fit_stripes(mean, use, period, tilt)
-    parts = find_parts(mean - stripes, noise)
-    y, x = np.mgrid[:height, :width].astype(np.float64)
-    for _ in range(2):
-        defects = sum((blob_model(p, y, x) for p in parts), np.zeros_like(mean))
-        stripes, tilt = fit_stripes(mean - defects, np.ones_like(use), period, tilt)
-        parts = find_parts(mean - stripes, noise)
-    defects = sum((blob_model(p, y, x) for p in parts), np.zeros_like(mean))
-    rest = mean - stripes - defects
-    # Accept only if what is left looks like plain noise, along and across the stripes.
-    fold, _, pad = tilt_line(rest, tilt)
-    fold = fold[pad:-pad]
-    fold = fold[np.isfinite(fold)]
-    flat_enough = fold.std() < 1.5 * 1.2533 * noise / np.sqrt(height)
-    smooth_enough = max(np.abs(match_score(rest, s, noise)).max() for s in SCALES) < Z_FIND + 1
-    if flat_enough and smooth_enough and robust_std(rest) < 1.05 * noise and np.isfinite(stripes + defects).all():
-        return stripes + defects, merge_points(parts, mean.shape)
-    return None
-
-
 def reconstruct(stack):
     """Return (image, [[x, y], ...]) for one field's frames, shape (n, H, W)."""
     mean = stack.mean(axis=0, dtype=np.float64)
@@ -330,7 +523,7 @@ def reconstruct(stack):
 
     try:
         with np.errstate(all="ignore"):
-            exact = exact_model(mean, raw, keep, tilt, line)
+            exact = joint_model(mean, raw, keep, tilt, line)
     except Exception:
         exact = None
     if exact is not None:

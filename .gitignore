@@ -1,0 +1,19 @@
+# Public challenge frames: download them from the portal (see README)
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local outputs
+local-inputs/
+prediction*.zip
+
+# Editors and OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Upload ZIPs: rebuilt from pattern1/run.py (see README)
+submissions/
