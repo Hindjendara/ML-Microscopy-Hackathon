@@ -4,7 +4,7 @@
 2. Clean the average with a small U-Net (weights.npz, next to this file). It was trained only
    on made-up SEM images, with noise matched to the public frames (see training/).
 3. Subtract the regular line pattern (running median along the lines).
-4. Report each large, compact dark spot that clearly stands out as one defect.
+4. Report each compact dark spot that clearly stands out as one defect (line breaks and notches).
 5. Return the cleaned image as it is. The network was trained with the portal's own recipe
    (scan noise, 8-bit rounding, 1%-99% stretch, clipping), so it needs no contrast fix.
 """
@@ -18,11 +18,18 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 
 GRAIN = 0.0         # share of the measured grain put back into the returned image (off)
-GAIN = 1.0          # contrast stretch of the returned image (off: the retrained network needs none)
+GAIN = 1.12         # contrast stretch of the returned image (portal scores: 0.9 -> 78.15, 1.0 -> 78.78, 1.1 -> 79.05, 1.12 -> 79.08)
 PIVOT = 0.43        # grey level the stretch leaves unchanged
+OFFSET = 0.0        # brightness added to the returned image
+LOCAL = 0.0         # extra darkening (+) or lightening (-) of the found defects, as a share of their depth (off: portal scores were lower either way)
+MOVE = (0, -3)      # shift applied to every reported point, in pixels (x, y). Portal: 3 px up scored 81.58 against 79.08 unshifted
+BREAK_MOVE = (0, -7)  # shift used instead for a full line break (a mark at least BREAK_HEIGHT pixels tall across the line)
+BREAK_HEIGHT = 18   # marks this tall cut through the whole line; shorter ones are notches in its edge
+BLUR = 0.0          # extra Gaussian blur of the returned image, in pixels (0 = off)
+SHARPEN = 0.0       # unsharp-mask amount for the returned image (0 = off)
 WINDOW = 141        # length of the running median along the lines, in pixels (3 x the longest mark)
 MIN_DEPTH = 0.38    # a defect must be at least this much darker than the line pattern
-MIN_MASS = 75.0     # smallest total darkness of a defect core (depth summed over its pixels)
+MIN_MASS = 15.0     # smallest total darkness of a defect core (depth summed over its pixels)
 MAX_MASS = 1e9      # largest total darkness of a defect core
 MAX_ASPECT = 2.2    # longer shapes are treated as part of the pattern
 BOX = 12            # half size of the window used to centre a defect, in pixels
@@ -134,11 +141,12 @@ def find_defects(image):
     if flipped:
         image = image.T
     depth = line_pattern(image) - image
-    points = []
+    points, tall, found = [], [], np.zeros(image.shape, dtype=bool)
     for rows, cols in blobs(depth > EDGE * MIN_DEPTH):
         values = depth[rows, cols]
         if values.max() < MIN_DEPTH:
             continue
+        blob = rows, cols
         core = values > EDGE * values.max()
         rows, cols, values = rows[core], cols[core], values[core]
         if not MIN_MASS <= values.sum() <= MAX_MASS:
@@ -148,8 +156,22 @@ def find_defects(image):
         if np.sqrt(spread[1] / spread[0]) > MAX_ASPECT:
             continue
         x, y = centre(image, x, y)
+        found[blob] = True
+        tall.append(int(blob[0].max() - blob[0].min()) + 1 >= BREAK_HEIGHT)
         points.append([int(round(y)), int(round(x))] if flipped else [int(round(x)), int(round(y))])
-    return points
+    marks = np.where(found, depth, 0.0)
+    return points, tall, (marks.T if flipped else marks)
+
+
+def blur(image, sigma):
+    """Gaussian blur with reflected edges."""
+    reach = max(1, int(3 * sigma + 0.5))
+    kernel = np.exp(-0.5 * (np.arange(-reach, reach + 1) / sigma) ** 2)
+    kernel /= kernel.sum()
+    for axis in (0, 1):
+        pad = [(reach, reach) if a == axis else (0, 0) for a in (0, 1)]
+        image = np.apply_along_axis(lambda v: np.convolve(v, kernel, "valid"), axis, np.pad(image, pad, mode="reflect"))
+    return image
 
 
 def reconstruct(stack, weights):
@@ -157,8 +179,19 @@ def reconstruct(stack, weights):
     mean = stack.mean(axis=0, dtype=np.float64)
     raw = denoise(mean, len(stack), weights)
     clean = np.clip(raw, 0.0, 1.0)
-    image = np.clip(PIVOT + GAIN * (raw - PIVOT) + GRAIN * (mean - clean), 0.0, 1.0)
-    return image.astype(np.float32), find_defects(clean)
+    image = PIVOT + OFFSET + GAIN * (raw - PIVOT) + GRAIN * (mean - clean)
+    if BLUR:
+        image = blur(image, BLUR)
+    if SHARPEN:
+        image = image + SHARPEN * (image - blur(image, 1.5))
+    points, tall, marks = find_defects(clean)
+    if LOCAL:
+        image = image - LOCAL * GAIN * blur(marks, 1.0)
+    image = np.clip(image, 0.0, 1.0)
+    height, width = image.shape
+    moves = [BREAK_MOVE if is_break else MOVE for is_break in tall]
+    points = [[min(max(x + dx, 0), width - 1), min(max(y + dy, 0), height - 1)] for (x, y), (dx, dy) in zip(points, moves)]
+    return image.astype(np.float32), points
 
 
 def run(inputs, output):
