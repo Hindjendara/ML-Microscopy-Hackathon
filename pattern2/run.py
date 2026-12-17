@@ -25,6 +25,8 @@ LOCAL = 0.0         # extra darkening (+) or lightening (-) of the found defects
 MOVE = (0, -3)      # shift applied to every reported point, in pixels (x, y). Portal: 3 px up scored 81.58 against 79.08 unshifted
 BREAK_MOVE = (0, -7)  # shift used instead for a full line break (a mark at least BREAK_HEIGHT pixels tall across the line)
 BREAK_HEIGHT = 18   # marks this tall cut through the whole line; shorter ones are notches in its edge
+IMAGE_SHIFT = (0, -1)  # move the whole returned image by this many pixels (x, y). Portal: 1 px up 81.86 against 81.58 unmoved; 3 px up 78.78
+DEFECT_SHARPEN = 0.0  # unsharp-mask amount applied only around the found defects (off: 81.78 with it, 81.86 without)
 BLUR = 0.0          # extra Gaussian blur of the returned image, in pixels (0 = off)
 SHARPEN = 0.0       # unsharp-mask amount for the returned image (0 = off)
 WINDOW = 141        # length of the running median along the lines, in pixels (3 x the longest mark)
@@ -187,7 +189,14 @@ def reconstruct(stack, weights):
     points, tall, marks = find_defects(clean)
     if LOCAL:
         image = image - LOCAL * GAIN * blur(marks, 1.0)
+    if DEFECT_SHARPEN:
+        near = np.clip(3.0 * blur((marks > 0).astype(float), 5.0), 0.0, 1.0)   # 1 on and around a defect, fading to 0 about 12 px away
+        image = image + DEFECT_SHARPEN * near * (image - blur(image, 2.0))
     image = np.clip(image, 0.0, 1.0)
+    if any(IMAGE_SHIFT):                                   # the edge row or column is repeated to fill
+        rows = np.clip(np.arange(image.shape[0]) - IMAGE_SHIFT[1], 0, image.shape[0] - 1)
+        cols = np.clip(np.arange(image.shape[1]) - IMAGE_SHIFT[0], 0, image.shape[1] - 1)
+        image = image[np.ix_(rows, cols)]
     height, width = image.shape
     moves = [BREAK_MOVE if is_break else MOVE for is_break in tall]
     points = [[min(max(x + dx, 0), width - 1), min(max(y + dy, 0), height - 1)] for (x, y), (dx, dy) in zip(points, moves)]
