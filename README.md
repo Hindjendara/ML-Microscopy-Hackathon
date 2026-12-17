@@ -13,7 +13,6 @@ Our entry for **SPARE: SEM Pattern and Anomaly Recovery with limited Exposure**.
 | `pattern1/versions/` | Earlier methods, kept for comparison. |
 | `pattern2/run.py` | **Current Pattern 2 method.** Needs `weights.npz` beside it; NumPy only. |
 | `pattern2/training/` | Makes the training images and trains the network (PyTorch, SciPy). |
-| `docs/` | Proposal for the no-dip merge and auto-chosen defect shape. |
 | `data/` | Public frames. Not in git: download them from the portal. |
 | `submissions/` | Upload ZIPs. Not in git: rebuilt with the commands below. |
 
@@ -52,7 +51,7 @@ The same comparison with one 1 kV frame:
 
 Public field, each 500 V frame alone against the average of the other ten: whole-image error 0.0052 (v2) to 0.0033 (v3), defect-area error 0.0193 to 0.0178, point `[44, 40]` every time.
 
-The defect types in the benchmark are our guesses, so these numbers rank the methods but do not predict the portal score. `run_v2_nodip_auto.py` was rebuilt from the proposal PDF and is not the original file.
+The defect types in the benchmark are our guesses, so these numbers rank the methods but do not predict the portal score. `run_v2_nodip_auto.py` was rebuilt from a teammate's written proposal and is not the original file.
 
 ## Pattern 2 method
 
