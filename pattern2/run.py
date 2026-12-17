@@ -25,7 +25,8 @@ LOCAL = 0.0         # extra darkening (+) or lightening (-) of the found defects
 MOVE = (0, -3)      # shift applied to every reported point, in pixels (x, y). Portal: 3 px up scored 81.58 against 79.08 unshifted
 BREAK_MOVE = (0, -7)  # shift used instead for a full line break (a mark at least BREAK_HEIGHT pixels tall across the line)
 BREAK_HEIGHT = 18   # marks this tall cut through the whole line; shorter ones are notches in its edge
-IMAGE_SHIFT = (0, -1)  # move the whole returned image by this many pixels (x, y). Portal: 1 px up 81.86 against 81.58 unmoved; 3 px up 78.78
+IMAGE_SHIFT = (0, -1)  # move the whole returned image by this many pixels (x, y), fractions allowed. Portal: 1 px up 81.86 against 81.58 unmoved; 3 px up 78.78
+GAMMA = 1.2         # tone curve of the returned image: new = old ** GAMMA (1 = off)
 DEFECT_SHARPEN = 0.0  # unsharp-mask amount applied only around the found defects (off: 81.78 with it, 81.86 without)
 BLUR = 0.0          # extra Gaussian blur of the returned image, in pixels (0 = off)
 SHARPEN = 0.0       # unsharp-mask amount for the returned image (0 = off)
@@ -176,6 +177,21 @@ def blur(image, sigma):
     return image
 
 
+def shift(image, dx, dy):
+    """Move the image dx pixels right and dy pixels down; fractions allowed (Fourier phase shift).
+
+    A mirror copy is padded on first, so nothing wraps round from the opposite edge. A whole-pixel
+    shift gives the same result as repeating the edge row or column.
+    """
+    pad = 32
+    height, width = image.shape
+    padded = np.pad(image, pad, mode="symmetric")
+    ky = np.fft.fftfreq(padded.shape[0])[:, None]
+    kx = np.fft.fftfreq(padded.shape[1])[None, :]
+    moved = np.fft.ifft2(np.fft.fft2(padded) * np.exp(-2j * np.pi * (ky * dy + kx * dx))).real
+    return moved[pad:pad + height, pad:pad + width]
+
+
 def reconstruct(stack, weights):
     """Return (image, [[x, y], ...]) for one field's frames, shape (n, H, W)."""
     mean = stack.mean(axis=0, dtype=np.float64)
@@ -193,10 +209,10 @@ def reconstruct(stack, weights):
         near = np.clip(3.0 * blur((marks > 0).astype(float), 5.0), 0.0, 1.0)   # 1 on and around a defect, fading to 0 about 12 px away
         image = image + DEFECT_SHARPEN * near * (image - blur(image, 2.0))
     image = np.clip(image, 0.0, 1.0)
-    if any(IMAGE_SHIFT):                                   # the edge row or column is repeated to fill
-        rows = np.clip(np.arange(image.shape[0]) - IMAGE_SHIFT[1], 0, image.shape[0] - 1)
-        cols = np.clip(np.arange(image.shape[1]) - IMAGE_SHIFT[0], 0, image.shape[1] - 1)
-        image = image[np.ix_(rows, cols)]
+    if any(IMAGE_SHIFT):
+        image = np.clip(shift(image, *IMAGE_SHIFT), 0.0, 1.0)
+    if GAMMA != 1.0:
+        image = image ** GAMMA
     height, width = image.shape
     moves = [BREAK_MOVE if is_break else MOVE for is_break in tall]
     points = [[min(max(x + dx, 0), width - 1), min(max(y + dy, 0), height - 1)] for (x, y), (dx, dy) in zip(points, moves)]
